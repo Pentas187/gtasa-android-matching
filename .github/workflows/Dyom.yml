@@ -1,0 +1,176 @@
+# DYOM build for GTA SA Android: applies the DYOM port to the decomp, builds libGTASA.so (armv7 and/or arm64), compiles
+# dyom.scm and, if you give it a release tag, patches your own APK. Nothing here is signed with a real key: the APK
+# gets a throw-away key, so install it instead of (not over) the original.
+name: DYOM build
+
+on:
+  workflow_dispatch:
+  push: 
+    inputs:
+      archs:
+        description: "Which libraries to build (the v2.10 APK you use only has arm64-v8a)"
+        type: choice
+        options: [arm64, armv7, both]
+        default: arm64
+      drop_limit_adjuster:
+        description: "Remove fastman92's limit adjuster plugin from the APK (it patches libGTASA by address and can crash a rebuilt library)"
+        type: boolean
+        default: true
+      make_apk:
+        description: "Also make the patched APK (needs your APK as apk_parts/part_aa and part_ab in the repo, or a release asset)"
+        type: boolean
+        default: true
+      apk_tag:
+        description: "Optional: release tag. If your APK is not in apk_parts/, it is taken from this release; results are also published there"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  NIX_BUILD_SHELL: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.p.outputs.archs }}
+    steps:
+      - id: p
+        run: |
+          case "${{ inputs.archs }}" in
+            armv7) echo 'archs=["armv7"]' >> "$GITHUB_OUTPUT" ;;
+            arm64) echo 'archs=["arm64"]' >> "$GITHUB_OUTPUT" ;;
+            *)     echo 'archs=["armv7","arm64"]' >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  script:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile DYOM to dyom.scm
+        run: |
+          set -e
+          test -f DYOM_port.zip || { echo "::error::Upload DYOM_port.zip to the repository root first"; exit 1; }
+          mkdir -p /tmp/p out && unzip -q DYOM_port.zip -d /tmp/p
+          python3 /tmp/p/dyomc/compiler.py /tmp/p/dyomc/scr_android.txt out/dyom.scm
+          ls -l out/dyom.scm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dyom-scm
+          path: out/dyom.scm
+
+  libs:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.archs) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Apply the DYOM port
+        run: |
+          set -e
+          test -f DYOM_port.zip || { echo "::error::Upload DYOM_port.zip to the repository root first"; exit 1; }
+          rm -rf /tmp/p && mkdir /tmp/p && unzip -q DYOM_port.zip -d /tmp/p
+          patch -p1 < /tmp/p/patches/dyom-hooks.patch
+          mkdir -p src/Code/DYOM && cp /tmp/p/src/Code/DYOM/* src/Code/DYOM/
+
+      - uses: cachix/install-nix-action@v30
+
+      # make's last step compares with the original's hash, which can never match a modified build: build the library
+      # target itself and stop before the check
+      - name: Build libGTASA.so
+        id: b
+        run: |
+          if [ "${{ matrix.arch }}" = "arm64" ]; then T=build/arm64/libGTASA.so; else T=build/libGTASA.so; fi
+          nix-shell nix/ci-shell.nix --run "make -j\"\$(nproc)\" ARCH=${{ matrix.arch }} $T"
+          ls -l "$T"
+          echo "lib=$T" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libGTASA-${{ matrix.arch }}
+          path: ${{ steps.b.outputs.lib }}
+
+  apk:
+    needs: [libs, script]
+    if: ${{ inputs.make_apk }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y zip unzip apksigner zipalign default-jre-headless
+
+      # Two ways to bring your original APK (it is far bigger than the 25 MB web upload limit):
+      #  1. parts under apk_parts/ in the repo (each below 25 MB, e.g. part_aa and part_ab), joined here
+      #  2. a Release asset (up to 2 GB per file), tag = the apk_tag input
+      - name: Get the original APK
+        run: |
+          set -e
+          if ls apk_parts/part_* >/dev/null 2>&1; then
+            echo "joining $(ls apk_parts/part_* | wc -l) parts"
+            cat $(ls apk_parts/part_* | sort) > patched.apk
+          else
+            test -n "${{ inputs.apk_tag }}" || { echo "::error::No apk_parts/part_* folder in the repo and no apk_tag given"; exit 1; }
+            mkdir dl
+            gh release download "${{ inputs.apk_tag }}" --repo "${{ github.repository }}" --pattern '*.apk' --dir dl \
+              || { echo "::error::No APK found: attach it to the release '${{ inputs.apk_tag }}' or upload apk_parts/part_* to the repo"; exit 1; }
+            ORIG=$(ls dl/*.apk | grep -v GTASA_DYOM | head -1)
+            echo "original: $ORIG"; cp "$ORIG" patched.apk
+          fi
+          unzip -l patched.apk | grep -E 'lib/(armeabi-v7a|arm64-v8a)/libGTASA.so' || { echo "::error::This does not look like the GTA SA APK (no libGTASA.so inside)"; exit 1; }
+          ls -l patched.apk
+
+      - name: Swap the libraries, add dyom.scm and sign
+        run: |
+          set -e
+          mkdir -p work/lib/armeabi-v7a work/lib/arm64-v8a work/assets/data/script
+          # only replace the ABIs the APK actually has
+          if unzip -l patched.apk | grep -q 'lib/arm64-v8a/libGTASA.so' && [ -f art/libGTASA-arm64/libGTASA.so ]; then cp art/libGTASA-arm64/libGTASA.so work/lib/arm64-v8a/; fi
+          if unzip -l patched.apk | grep -q 'lib/armeabi-v7a/libGTASA.so' && [ -f art/libGTASA-armv7/libGTASA.so ]; then cp art/libGTASA-armv7/libGTASA.so work/lib/armeabi-v7a/; fi
+          rmdir work/lib/armeabi-v7a work/lib/arm64-v8a 2>/dev/null || true
+          test -d work/lib || { echo "::error::No built library matches an ABI inside the APK (APK has: $(unzip -l patched.apk | grep -o 'lib/[a-z0-9-]*/libGTASA.so' | tr '\n' ' '))"; exit 1; }
+          # DYOM script inside the APK assets: the game finds it like data/script/mainV1.scm (no manual copy needed)
+          cp art/dyom-scm/dyom.scm work/assets/data/script/dyomV1.scm
+          zip -q -d patched.apk 'META-INF/*' || true
+          if [ "${{ inputs.drop_limit_adjuster }}" = "true" ]; then zip -q -d patched.apk 'lib/*/libplugin_fastman92limitAdjuster.so' || true; fi
+          (cd work && zip -q -r ../patched.apk lib assets)
+          unzip -tq patched.apk
+          zipalign -f -p 4 patched.apk aligned.apk
+          keytool -genkeypair -keystore ks.jks -storepass android -keypass android -alias dyom -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DYOM"
+          apksigner sign --ks ks.jks --ks-pass pass:android --key-pass pass:android --out GTASA_DYOM.apk aligned.apk
+          apksigner verify GTASA_DYOM.apk
+          cp art/dyom-scm/dyom.scm dyom.scm
+          ls -l GTASA_DYOM.apk dyom.scm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GTASA_DYOM-apk
+          path: |
+            GTASA_DYOM.apk
+            dyom.scm
+
+      - name: Also publish to the release (only if apk_tag is set)
+        if: ${{ inputs.apk_tag != '' }}
+        continue-on-error: true
+        run: |
+          gh release view "${{ inputs.apk_tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1 \
+            || gh release create "${{ inputs.apk_tag }}" --repo "${{ github.repository }}" --title "${{ inputs.apk_tag }}" --notes "DYOM build" --prerelease
+          gh release upload "${{ inputs.apk_tag }}" GTASA_DYOM.apk dyom.scm --repo "${{ github.repository }}" --clobber
+          
